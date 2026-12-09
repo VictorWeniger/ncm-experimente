@@ -81,16 +81,35 @@ def solve_count(grid, limit=2):
 
 
 def random_full_grid(rng):
-    """Vollständig gelöstes Sudoku: Basismuster + zufällige gültigkeitserhaltende Permutationen."""
-    base = lambda r, c: (3 * (r % 3) + r // 3 + c) % 9
-    bands = rng.sample(range(3), 3)
-    rows = [b * 3 + r for b in bands for r in rng.sample(range(3), 3)]
-    stacks = rng.sample(range(3), 3)
-    cols = [s * 3 + c for s in stacks for c in rng.sample(range(3), 3)]
-    digits = rng.sample(range(1, 10), 9)
-    g = [digits[base(r, c)] for r in rows for c in cols]
-    if rng.random() < 0.5:  # transponieren
-        g = [g[c * 9 + r] for r in range(9) for c in range(9)]
+    """Zufaelliges vollstaendiges Sudoku per randomisiertem Backtracking.
+
+    Frueher: Basismuster + Permutationen. Das erzeugt nur Gitter EINER Aequivalenzklasse
+    (jedes Band besteht aus nur 3 verschiedenen Ziffern-Tripeln, offizielle Gitter ~8,6 von 9).
+    Das Modell lernt diese Regelmaessigkeit und verlernt echte Sudokus (Exp 4: 85 -> 39 %).
+    """
+    g = [0] * 81
+    rows, cols, boxes = [0] * 9, [0] * 9, [0] * 9
+
+    def rec(i):
+        if i == 81:
+            return True
+        r, c = divmod(i, 9)
+        b = box(r, c)
+        digits = list(range(1, 10))
+        rng.shuffle(digits)
+        for d in digits:
+            m = 1 << (d - 1)
+            if rows[r] & m or cols[c] & m or boxes[b] & m:
+                continue
+            g[i] = d
+            rows[r] |= m; cols[c] |= m; boxes[b] |= m
+            if rec(i + 1):
+                return True
+            rows[r] ^= m; cols[c] ^= m; boxes[b] ^= m
+            g[i] = 0
+        return False
+
+    rec(0)
     return g
 
 

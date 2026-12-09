@@ -98,12 +98,28 @@ echo ">>> GPU: $GPU_NAME (${VRAM_GB} GB) | bf16: ${BF16:-nein} | LOWVRAM=$LOWVRA
 echo ">>> Modus: BUDGET_H=$BUDGET_H STEPS=$STEPS N_EVAL=$N_EVAL SEARCH_N=$SEARCH_N SEARCH_TASKS='$SEARCH_TASKS' FULL=${FULL:-0}"
 
 # ===== Tier 1: Exp 4 -- Sudoku-Nachtraining (die Kern-Ergebnislücke, laeuft auch auf T4) =====
-run exp4_data       python experiments/sudoku_data.py --n 50000 --clues 30,35,40 --out data/sudoku/train --workers 8
-run exp4_train_ctrl python experiments/train_selfcond.py --task hard --out runs/ctrl --p_self 0.0 --steps 5000 --bs "$EXP4_BS" $EXP4_LR $BF16
-run exp4_train_self python experiments/train_selfcond.py --task hard --out runs/self --p_self 0.5 --steps 5000 --bs "$EXP4_BS" $EXP4_LR $BF16
-run exp4_eval_base  python experiments/feedback_sudoku.py --task hard --n "$N_EVAL" --no_levels --variants "$VARS" --tag exp4-base
-run exp4_eval_ctrl  python experiments/feedback_sudoku.py --task hard --n "$N_EVAL" --no_levels --variants "$VARS" --ckpt_dir runs/ctrl --tag exp4-ctrl
-run exp4_eval_self  python experiments/feedback_sudoku.py --task hard --n "$N_EVAL" --no_levels --variants "$VARS" --ckpt_dir runs/self --tag exp4-self
+# v2: neue Trainingsdaten. Der alte Generator erzeugte nur Gitter EINER Aequivalenzklasse
+# (Basismuster + Permutationen) -> Modell driftete von 85 % auf 39 %. Neue Marker/Ordner,
+# damit die alten (fehlerhaften) Laeufe erhalten bleiben und nichts von Hand geloescht werden muss.
+TRV2=data/sudoku/train_v2
+run exp4v2_data       python experiments/sudoku_data.py --n 50000 --clues 30,35,40 --out "$TRV2" --workers 8
+# Kurzer Check (1000 Schritte, konstante Lernrate): alte Daten fielen hier auf ~58 %.
+# Erst wenn das Modell stabil bleibt (>= 80 %), werden die langen Trainings gestartet.
+LRC=1e-4; [ "$LOWVRAM" = 1 ] && LRC=1.5e-5
+run exp4v2_check bash -c "python experiments/train_selfcond.py --task hard --train_dir $TRV2 --out runs/v2_check --p_self 0.0 \
+    --steps 1000 --eval_every 250 --bs $EXP4_BS --lr $LRC --lr_min $LRC $BF16 2>&1 | tee logs/v2_check.txt
+  v=\$(grep -o 'gelöst [0-9.]*' logs/v2_check.txt | tail -1 | grep -o '[0-9.]*\$')
+  echo \"\${v:-0}\" > $STATE/exp4v2_check.val; echo \"v2-Check: greedy gelöst \${v:-0} % nach 1000 Schritten\""
+V2=$(cat "$STATE/exp4v2_check.val" 2>/dev/null || echo 0)
+if awk "BEGIN{exit !(${V2:-0} >= 80)}"; then
+  run exp4v2_train_ctrl python experiments/train_selfcond.py --task hard --train_dir "$TRV2" --out runs/v2_ctrl --p_self 0.0 --steps 5000 --bs "$EXP4_BS" $EXP4_LR $BF16
+  run exp4v2_train_self python experiments/train_selfcond.py --task hard --train_dir "$TRV2" --out runs/v2_self --p_self 0.5 --steps 5000 --bs "$EXP4_BS" $EXP4_LR $BF16
+  run exp4v2_eval_ctrl  python experiments/feedback_sudoku.py --task hard --n "$N_EVAL" --no_levels --variants "$VARS" --ckpt_dir runs/v2_ctrl --tag exp4v2-ctrl
+  run exp4v2_eval_self  python experiments/feedback_sudoku.py --task hard --n "$N_EVAL" --no_levels --variants "$VARS" --ckpt_dir runs/v2_self --tag exp4v2-self
+else
+  echo "[WARN] v2-Check nur ${V2} % (< 80) -> Modell driftet weiter, Exp-4-Training uebersprungen (spart Units). Rest laeuft."
+fi
+run exp4_eval_base    python experiments/feedback_sudoku.py --task hard --n "$N_EVAL" --no_levels --variants "$VARS" --tag exp4-base
 
 # ===== Tier 5 vorgezogen: Exp 8 -- Suche + Value (klein, laeuft sicher auf T4) =====
 for T in $SEARCH_TASKS; do
