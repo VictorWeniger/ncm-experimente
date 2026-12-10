@@ -61,7 +61,11 @@ ap.add_argument("--warmup", type=int, default=200)
 ap.add_argument("--wd", type=float, default=0.01)
 ap.add_argument("--log_every", type=int, default=50)
 ap.add_argument("--eval_every", type=int, default=500)
-ap.add_argument("--n_val", type=int, default=500, help="Validierung auf den ersten Testbrettern (nur greedy gelöst %)")
+ap.add_argument("--n_val", type=int, default=500, help="Validierung auf den ersten Testbrettern")
+ap.add_argument("--val_offset", type=int, default=0, help="erstes Validierungsbrett (Bretter 0..999 = Validierung, 1000..1999 = Test)")
+ap.add_argument("--schedule_steps", type=int, default=0,
+                help="Länge des Lernratenplans (0 = --steps). Z.B. --steps 1000 --schedule_steps 5000: die ersten 1000 Schritte eines 5000er Plans")
+ap.add_argument("--val_gen_dir", default="", help="optional: generierte Rätsel (nicht im Training) für den Verlust auf Trainingsverteilung")
 ap.add_argument("--device", default="auto")
 ap.add_argument("--bf16", action="store_true", help="bfloat16-Autocast (nur CUDA)")
 ap.add_argument("--seed", type=int, default=0)
@@ -112,8 +116,12 @@ VOCAB = [vq.embeddings[i].weight.shape[0] for i in range(K)]
 puzzles = pickle.load(open(os.path.join(a.train_dir, "puzzles.pickle"), "rb"))
 solutions = pickle.load(open(os.path.join(a.train_dir, "solutions.pickle"), "rb"))
 val_dir = os.path.join(ROOT, "data", "sudoku", a.task)
-val_p = pickle.load(open(os.path.join(val_dir, CFG.data.test), "rb"))[:a.n_val]
-val_s = pickle.load(open(os.path.join(val_dir, CFG.data.test_refs), "rb"))[:a.n_val]
+val_p = pickle.load(open(os.path.join(val_dir, CFG.data.test), "rb"))[a.val_offset:a.val_offset + a.n_val]
+val_s = pickle.load(open(os.path.join(val_dir, CFG.data.test_refs), "rb"))[a.val_offset:a.val_offset + a.n_val]
+gen_p = gen_s = None
+if a.val_gen_dir:
+    gen_p = pickle.load(open(os.path.join(a.val_gen_dir, "puzzles.pickle"), "rb"))[:a.n_val]
+    gen_s = pickle.load(open(os.path.join(a.val_gen_dir, "solutions.pickle"), "rb"))[:a.n_val]
 print(f"Gerät {dev} | Training {len(puzzles)} Rätsel | Validierung {len(val_p)} | Ebenen {LEVELS} | p_self {a.p_self}")
 
 
@@ -192,24 +200,61 @@ def loss_on(logits, tgt, mask):
     return (ce * w).sum() / w.sum().clamp_min(1e-8)
 
 
+SEP_TOK = 10
+UNITS = torch.tensor([[r * 9 + c for c in range(9)] for r in range(9)] + [[r * 9 + c for r in range(9)] for c in range(9)]
+                     + [[(3 * (b // 3) + i) * 9 + 3 * (b % 3) + j for i in range(3) for j in range(3)] for b in range(9)])
+
+
+@torch.no_grad()
+def teacher_nll(P_, S_):
+    """Verlust mit sauberen (unverfälschten) Lösungs-Codes als Eingabe, Modus eval. Stetig und
+    viel weniger verrauscht als 'gelöst %', deshalb das Hauptsignal für Kurzvergleiche."""
+    tot, n = 0.0, 0
+    for s in range(0, len(P_), 128):
+        pfx = torch.tensor([x[:P] for x in P_[s:s + 128]], device=dev)
+        tgt = vqvae.encode(torch.tensor(S_[s:s + 128], device=dev))
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=(a.bf16 and dev == "cuda")):
+            l = loss_on(logits_for(pfx, tgt), tgt, torch.ones_like(tgt, dtype=torch.float))
+        tot += l.item() * len(pfx)
+        n += len(pfx)
+    return tot / n
+
+
 @torch.no_grad()
 def validate():
+    """Greedy auf den Validierungsbrettern. Liefert gelöst %, Zellen-Genauigkeit, ob die Vorgaben
+    stimmen, Regelverstöße je Brett, Verlust (offiziell, und optional generiert) und den Vektor
+    gelöst/ungelöst je Brett (für gepaarte Vergleiche)."""
     net.eval()
-    solved, n = 0, 0
+    solved, cell, given_ok, given_n, viol = [], 0.0, 0, 0, 0.0
     for s in range(0, len(val_p), 128):
         pfx = torch.tensor([x[:P] for x in val_p[s:s + 128]], device=dev)
         board = decode(net.generate(None, pfx, temperature=0.0, top_k=0, top_p=1.0, cfg_scale=0.0))
         ref = torch.tensor(val_s[s:s + 128], device=dev)
-        solved += (board == ref).all(1).sum().item()
-        n += len(pfx)
+        solved += (board == ref).all(1).tolist()
+        digit = ref != SEP_TOK
+        cell += ((board == ref) & digit).sum().item() / digit.sum().item() * len(pfx)
+        giv = (pfx[:, 1:1 + ref.shape[1]] >= 1) & (pfx[:, 1:1 + ref.shape[1]] <= 9)
+        given_ok += ((board == pfx[:, 1:1 + ref.shape[1]]) & giv).sum().item()
+        given_n += giv.sum().item()
+        g81 = board[digit].view(len(pfx), 81)
+        g81 = torch.where(g81 > 9, torch.zeros_like(g81), g81)
+        oh = F.one_hot(g81[:, UNITS.to(dev)], 10)[..., 1:]          # (B, 27, 9, 9)
+        viol += (oh.sum(2) - 1).clamp(min=0).sum((1, 2)).float().sum().item()
+    n = len(val_p)
+    r = {"val_solved": sum(solved) / n * 100, "val_cell_acc": cell / n * 100,
+         "val_givens_ok": given_ok / max(given_n, 1) * 100, "val_violations": viol / n,
+         "val_nll": teacher_nll(val_p, val_s), "solved_vec": [int(x) for x in solved]}
+    if gen_p is not None:
+        r["gen_nll"] = teacher_nll(gen_p, gen_s)
     net.train()
-    return solved / n * 100
+    return r
 
 
 def lr_at(step):
     if step < a.warmup:
         return a.lr * (step + 1) / a.warmup
-    t = (step - a.warmup) / max(1, a.steps - a.warmup)
+    t = (step - a.warmup) / max(1, (a.schedule_steps or a.steps) - a.warmup)
     return a.lr_min + 0.5 * (a.lr - a.lr_min) * (1 + math.cos(math.pi * t))
 
 
@@ -220,9 +265,19 @@ opt = torch.optim.AdamW([p for p in net.parameters() if p.requires_grad], lr=a.l
 use_amp = a.bf16 and dev == "cuda"
 log = []
 
-v0 = validate()
+def show(step, r):
+    print(f"  Validierung nach {step} Schritten: greedy gelöst {r['val_solved']:.1f} % (Start {v0:.1f} %) | Zellen "
+          f"{r['val_cell_acc']:.2f} % | Vorgaben ok {r['val_givens_ok']:.2f} % | Regelverstöße/Brett {r['val_violations']:.2f} | "
+          f"Verlust offiziell {r['val_nll']:.4f}" + (f" | generiert {r['gen_nll']:.4f}" if 'gen_nll' in r else ""), flush=True)
+
+
+r0 = validate()
+v0 = r0["val_solved"]
 print(f"Start: greedy gelöst (Validierung) {v0:.1f} %", flush=True)
-log.append({"step": 0, "val_solved": v0})
+show(0, r0)
+log.append({"step": 0, **{k: v for k, v in r0.items() if k != "solved_vec"}})
+vecs = {0: r0["solved_vec"]}
+best = (v0, 0)
 net.train()
 t0 = time.time()
 run = {"loss_clean": 0.0, "loss_self": 0.0, "n_clean": 0, "n_self": 0, "repair_ok": 0.0, "k": 0.0}
@@ -276,11 +331,18 @@ for step in range(a.steps):
         run = {key: 0.0 if isinstance(v, float) else 0 for key, v in run.items()}
 
     if (step + 1) % a.eval_every == 0 or step + 1 == a.steps:
-        v = validate()
-        log.append({"step": step + 1, "val_solved": v})
-        print(f"  Validierung nach {step + 1} Schritten: greedy gelöst {v:.1f} % (Start {v0:.1f} %)", flush=True)
+        r = validate()
+        v = r["val_solved"]
+        log.append({"step": step + 1, **{k: x for k, x in r.items() if k != "solved_vec"}})
+        vecs[step + 1] = r["solved_vec"]
+        show(step + 1, r)
         torch.save({"model": net.state_dict(), "step": step + 1, "args": vars(a)}, os.path.join(a.out, "generator.pt"))
+        if v > best[0]:  # bester Stand nach Validierung (Auswahl NUR auf Validierung, Bericht auf Testbrettern)
+            best = (v, step + 1)
+            torch.save({"model": net.state_dict(), "step": step + 1, "args": vars(a)}, os.path.join(a.out, "best.pt"))
         json.dump(log, open(os.path.join(a.out, "log.json"), "w"), indent=2)
+        json.dump({"val_offset": a.val_offset, "n_val": len(val_p), "vecs": vecs, "best": best},
+                  open(os.path.join(a.out, "val_vecs.json"), "w"))
 
 # Tokenizer und Config daneben legen, damit die Auswerte-Skripte den Ordner direkt nutzen können
 for f in (CFG.checkpoints.tokenizer, "config.yaml"):

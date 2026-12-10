@@ -33,6 +33,7 @@ ALL_VARIANTS = ["baseline", "clamp",
 ap = argparse.ArgumentParser()
 ap.add_argument("--task", default="hard", choices=["easy", "medium", "hard"])
 ap.add_argument("--n", type=int, default=2000)
+ap.add_argument("--offset", type=int, default=0, help="ab diesem Brett auswerten (z.B. 1000 = Test-Hälfte, 0..999 ist Validierung)")
 ap.add_argument("--bs", type=int, default=128)
 ap.add_argument("--rounds", type=int, default=4, help="max. Feedback-Runden")
 ap.add_argument("--samples", type=int, default=8, help="N für sampleN")
@@ -85,8 +86,8 @@ LEVELS = list(vq.levels)
 K = len(LEVELS)
 P = int(CFG.model.prefix_len)
 
-items = pickle.load(open(os.path.join(dd, CFG.data.test), "rb"))[:a.n]
-refs = pickle.load(open(os.path.join(dd, CFG.data.test_refs), "rb"))[:a.n]
+items = pickle.load(open(os.path.join(dd, CFG.data.test), "rb"))[a.offset:a.offset + a.n]
+refs = pickle.load(open(os.path.join(dd, CFG.data.test_refs), "rb"))[a.offset:a.offset + a.n]
 dec = lambda ids: tk.pre_tokenizer.decode([t for t in ids], skip_special_tokens=True)
 refs = [r if isinstance(r, str) else dec(r) for r in refs]
 
